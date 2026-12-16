@@ -147,6 +147,26 @@ class RoboracerPolicyService:
                 checkpoint_path, device_map={"": 0}, dtype=torch.bfloat16,
             )
             self.model = hf_model.model
+            n_fixed = 0
+            for _mod in self.model.modules():
+                if type(_mod).__name__ == "TimestepEmbedder" and hasattr(_mod, "_timestep_frequencies"):
+                    _f = _mod._build_timestep_frequencies(
+                        _mod.frequency_embedding_size, max_period=10000,
+                        device=_mod._timestep_frequencies.device,
+                    )
+                    _mod.register_buffer("_timestep_frequencies", _f, persistent=False)
+                    n_fixed += 1
+                _inv = getattr(_mod, "inv_freq", None)
+                _oinv = getattr(_mod, "original_inv_freq", None)
+                if _inv is not None and _oinv is not None and (
+                    _oinv.dtype != _inv.dtype or _oinv.shape != _inv.shape
+                    or not torch.isfinite(_oinv).all()
+                    or bool((_oinv.float() - _inv.float()).abs().max() > 1e-3)
+                ):
+                    _mod.original_inv_freq = _inv.detach().clone()
+                    n_fixed += 1
+            if n_fixed:
+                log.info(f"[roboracer-policy-server] rebuilt {n_fixed} non-persistent buffer(s) after meta init")
         else:
             setup_overrides = OmniSetupOverrides.model_validate({
                 "checkpoint_path": checkpoint_path,
@@ -163,14 +183,17 @@ class RoboracerPolicyService:
             self.model = pipe.model
         self.model.eval()
 
-        # Instantiate the real dataset only to read its fixed config (fps,
-        # domain_id, viewpoint, action_normalization) consistently with
-        # training, rather than re-guessing those values by hand.
-        self._ref_dataset = RoboracerDataset(root=eval_root, fps=15.0, chunk_length=_CHUNK_LENGTH,
-                                              action_normalization="minmax")
-
         stats_raw = load_action_stats(str(_STATS_PATH))
         self._stats = {k: torch.from_numpy(v).float() for k, v in stats_raw.items()}
+
+        # Instantiate the real dataset only when present on disk so inference
+        # does not crash on servers without local eval parquet files.
+        self._ref_dataset = None
+        if eval_root and Path(eval_root).exists():
+            self._ref_dataset = RoboracerDataset(
+                root=eval_root, fps=15.0, chunk_length=_CHUNK_LENGTH,
+                action_normalization="minmax",
+            )
 
         self._lock = threading.Lock()
         log.info("[roboracer-policy-server] ready")
@@ -187,16 +210,30 @@ class RoboracerPolicyService:
         frame = torch.from_numpy(image_hwc_uint8).permute(2, 0, 1).float() / 255.0  # [C,H,W] in [0,1]
         video = frame.unsqueeze(0).repeat(_CHUNK_LENGTH + 1, 1, 1, 1)  # [T,C,H,W]
         action = torch.zeros(_CHUNK_LENGTH, 9)
-        ds = self._ref_dataset
-        return ds._build_result(
-            mode="policy",
-            video=video,
-            action=action,
-            ai_caption=caption,
-            additional_view_description=(
-                "A single front-facing camera mounted on a 1/10th-scale autonomous vehicle."
-            ),
-        )
+        view_desc = "A single front-facing camera mounted on a 1/10th-scale autonomous vehicle."
+        if self._ref_dataset is not None:
+            return self._ref_dataset._build_result(
+                mode="policy",
+                video=video,
+                action=action,
+                ai_caption=caption,
+                additional_view_description=view_desc,
+            )
+        from cosmos_framework.data.vfm.action.action_normalization import normalize_action
+
+        formatted_video = (video * 255.0).clamp(0.0, 255.0).to(torch.uint8).permute(1, 0, 2, 3)
+        normalized_action = normalize_action(action, "minmax", self._stats)
+        return {
+            "ai_caption": caption,
+            "video": formatted_video,
+            "action": normalized_action,
+            "conditioning_fps": torch.tensor(15, dtype=torch.long),
+            "mode": "policy",
+            "domain_id": torch.tensor(1, dtype=torch.long),
+            "viewpoint": "ego_view",
+            "idle_frames": torch.tensor(0, dtype=torch.long),
+            "additional_view_description": view_desc,
+        }
 
     def predict(self, image_hwc_uint8: np.ndarray, direction: str = _DEFAULT_DIRECTION,
                 caption: str | None = None) -> dict:

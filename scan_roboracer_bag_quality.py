@@ -67,7 +67,11 @@ def main() -> None:
 
     results = []
     for bag_path in bag_files:
-        r = scan_bag(bag_path)
+        try:
+            r = scan_bag(bag_path)
+        except ValueError as exc:
+            print(f"{bag_path.parent.name}: SKIP ({exc})")
+            continue
         results.append(r)
         glitch_pct = 100.0 * r["n_glitch"] / max(1, r["n_frames"])
         flag = "  <-- BAD" if glitch_pct > 1.0 or r["n_valid_odom"] < 0.5 * r["n_frames"] else ""

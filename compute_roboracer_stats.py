@@ -50,7 +50,7 @@ MAX_YAW_DELTA_DEG = 45.0
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--train-root",
+        "--train-root", "--dataset-dir", dest="train_root",
         type=Path,
         nargs="+",
         default=[Path("/scratch/tarunrav/roboracer_lerobot_train")],
@@ -116,6 +116,7 @@ def main() -> None:
         backup.write_text(args.out.read_text())
         print(f"\nBacked up old stats to {backup}")
 
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(stats, indent=4))
     print(f"Wrote new train-only stats to {args.out}")
 

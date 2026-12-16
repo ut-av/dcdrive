@@ -39,6 +39,7 @@ from cosmos_framework.data.vfm.action.transforms import build_sequence_plan_from
 from cosmos_framework.inference.args import OmniSetupArgs, OmniSetupOverrides
 from cosmos_framework.inference.common.args import CheckpointType
 from cosmos_framework.inference.inference import OmniInference
+from cosmos_framework.scripts.action_policy_server_utils import maybe_init_distributed
 
 _STATS_PATH = Path(__file__).parent / "cosmos_framework/data/vfm/action/datasets/stats/roboracer_stats.json"
 _ACTION_NAMES = ["pos_x", "pos_y", "pos_z", "rot_0", "rot_1", "rot_2", "rot_3", "rot_4", "rot_5"]
@@ -331,16 +332,37 @@ def main():
     parser.add_argument("--checkpoint-path", type=str, required=True)
     # Default to the held-out TEST split (not the training data) — this script
     # exists to check generalization, not memorization.
-    parser.add_argument("--dataset-root", type=str, default="/scratch/tarunrav/roboracer_lerobot_test")
+    parser.add_argument(
+        "--dataset-root", "--dataset-dir", dest="dataset_root",
+        type=str, default="/scratch/tarunrav/roboracer_lerobot_test",
+    )
+    parser.add_argument(
+        "--mode", type=str, default="policy",
+        choices=["policy", "inverse_dynamics", "forward_dynamics", "joint"],
+        help="Evaluation conditioning mode (default: policy — deployable single-frame).",
+    )
+    parser.add_argument("--experiment", type=str, default="action_policy_roboracer_nano",
+                        help="Experiment config name (used for DCP checkpoints).")
+    parser.add_argument(
+        "--vae-path", type=str,
+        default=f"{Path.home()}/cosmos-framework/examples/checkpoints/wan22_vae/Wan2.2_VAE.pth",
+        help="Wan2.2 VAE path (used for DCP checkpoints).",
+    )
     parser.add_argument("--num-samples", type=int, default=8)
     parser.add_argument("--guidance", type=float, default=3.0)
     parser.add_argument("--num-steps", type=int, default=4)
     parser.add_argument("--shift", type=float, default=5.0)
-    parser.add_argument("--plot-dir", type=str, default="/scratch/tarunrav/roboracer_check_predictions/plots")
+    parser.add_argument(
+        "--plot-dir", "--output-dir", dest="plot_dir",
+        type=str, default="/scratch/tarunrav/roboracer_check_predictions/plots",
+    )
     args = parser.parse_args()
 
-    print(f"Loading dataset from {args.dataset_root}...")
-    ds = RoboracerDataset(root=args.dataset_root, fps=15.0, chunk_length=32, action_normalization="minmax")
+    print(f"Loading dataset from {args.dataset_root} (mode={args.mode})...")
+    ds = RoboracerDataset(
+        root=args.dataset_root, fps=15.0, chunk_length=32,
+        mode=args.mode, action_normalization="minmax",
+    )
     print(f"Dataset has {len(ds)} windows")
 
     # Model-ready view of the same windows: resized/padded video, sequence_plan,
@@ -350,6 +372,7 @@ def main():
         root=args.dataset_root,
         fps=15.0,
         chunk_length=32,
+        mode=args.mode,
         action_normalization="minmax",
         resolution="256",
         max_action_dim=64,
@@ -361,23 +384,54 @@ def main():
           f"{len(turn_idxs[:args.num_samples//2])} turning")
 
     print(f"\nLoading model from {args.checkpoint_path}...")
-    setup_overrides = OmniSetupOverrides.model_validate({
-        "checkpoint_path": args.checkpoint_path,
-        "checkpoint_type": CheckpointType.DCP,
-        "experiment": "action_policy_roboracer_nano",
-        "experiment_overrides": [
-            f"model.config.tokenizer.vae_path={Path.home()}/cosmos-framework/examples/checkpoints/wan22_vae/Wan2.2_VAE.pth",
-        ],
-        "output_dir": "/scratch/tarunrav/roboracer_check_predictions",
-        "guardrails": False,
-        # Training disabled EMA (model.ema.enabled=false in the repro TOML), so the
-        # checkpoint has no net_ema.* weights — default use_ema_weights=True would try
-        # to load them and fail with "Missing key in checkpoint state_dict: net_ema...".
-        "use_ema_weights": False,
-    })
-    setup_args = setup_overrides.build_setup()
-    pipe = OmniInference.create(setup_args)
-    model = pipe.model
+    maybe_init_distributed()
+    checkpoint_type = CheckpointType.from_path(Path(args.checkpoint_path))
+    print(f"Detected checkpoint type: {checkpoint_type}")
+    if checkpoint_type == CheckpointType.HF:
+        from cosmos_framework.inference.model import Cosmos3OmniModel
+
+        hf_model = Cosmos3OmniModel.from_pretrained(
+            args.checkpoint_path, device_map={"": 0}, dtype=torch.bfloat16,
+        )
+        model = hf_model.model
+        n_fixed = 0
+        for _mod in model.modules():
+            if type(_mod).__name__ == "TimestepEmbedder" and hasattr(_mod, "_timestep_frequencies"):
+                _f = _mod._build_timestep_frequencies(
+                    _mod.frequency_embedding_size, max_period=10000,
+                    device=_mod._timestep_frequencies.device,
+                )
+                _mod.register_buffer("_timestep_frequencies", _f, persistent=False)
+                n_fixed += 1
+            _inv = getattr(_mod, "inv_freq", None)
+            _oinv = getattr(_mod, "original_inv_freq", None)
+            if _inv is not None and _oinv is not None and (
+                _oinv.dtype != _inv.dtype or _oinv.shape != _inv.shape
+                or not torch.isfinite(_oinv).all()
+                or bool((_oinv.float() - _inv.float()).abs().max() > 1e-3)
+            ):
+                _mod.original_inv_freq = _inv.detach().clone()
+                n_fixed += 1
+        if n_fixed:
+            print(f"Rebuilt {n_fixed} non-persistent buffer(s) after meta init")
+    else:
+        setup_overrides = OmniSetupOverrides.model_validate({
+            "checkpoint_path": args.checkpoint_path,
+            "checkpoint_type": CheckpointType.DCP,
+            "experiment": args.experiment,
+            "experiment_overrides": [
+                f"model.config.tokenizer.vae_path={args.vae_path}",
+            ],
+            "output_dir": "/scratch/tarunrav/roboracer_check_predictions",
+            "guardrails": False,
+            # Training disabled EMA (model.ema.enabled=false in the repro TOML), so the
+            # checkpoint has no net_ema.* weights — default use_ema_weights=True would try
+            # to load them and fail with "Missing key in checkpoint state_dict: net_ema...".
+            "use_ema_weights": False,
+        })
+        setup_args = setup_overrides.build_setup()
+        pipe = OmniInference.create(setup_args)
+        model = pipe.model
     model.eval()
     print("Model loaded.\n")
 
@@ -407,7 +461,7 @@ def main():
         video = model_sample["video"]  # [C, T, H, W]
         action_zeros = torch.zeros_like(model_sample["action"])  # [32, 64]
         sequence_plan = build_sequence_plan_from_mode(
-            mode="policy",
+            mode=args.mode,
             video_length=video.shape[1],
             action_length=action_zeros.shape[0],
         )

@@ -470,7 +470,7 @@ def convert(
     max_episodes: int = None,
     bag_names: list[str] | None = None,
     task_description: str = TASK_DESCRIPTION,
-    subgoal_lookahead_s: float = 5.0,
+    subgoal_lookahead_s: float = 0.0,
 ):
     """Convert bags in bags_dir to LeRobot v3.0 format.
 
@@ -515,7 +515,11 @@ def convert(
         episode_name = bag_path.parent.name
         print(f"\nProcessing {episode_name}...")
 
-        frames, odom = read_bag(bag_path)
+        try:
+            frames, odom = read_bag(bag_path)
+        except ValueError as exc:
+            print(f"  Skipping: {exc}")
+            continue
         print(f"  Raw: {len(frames)} frames, {len(odom)} odom readings")
 
         if len(frames) == 0:
@@ -620,9 +624,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--subgoal-lookahead-s",
         type=float,
-        default=5.0,
-        help="Seconds ahead to project as a subgoal dot on each frame (default 5.0). "
-             "Set to 0 to disable goal annotation."
+        default=0.0,
+        help="Seconds ahead to project as a subgoal dot on each frame (default 0.0, disabled to "
+             "match shipped checkpoints and live rollout). Set >0 (e.g. 5.0) to annotate dots."
     )
     args = parser.parse_args()
 
