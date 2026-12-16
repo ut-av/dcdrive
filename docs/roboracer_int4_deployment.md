@@ -148,18 +148,11 @@ docker ps           # confirm orin_roboracer is up; if not, bring up at least th
 
 ## 5. Make sure the client + deps are ready in the container
 
-**Don't assume these files are already on the car** — if you're using a
-different physical car than the one this was developed on, `/home/orin/`
-won't have them yet. Their verified source location is on **robolang**
-(`/scratch/tarunrav/roboracer_chunk_buffered_client.py` and
-`/scratch/tarunrav/social_baseline.py` — confirmed present there; notably
-**not** present on robolidar). Copy them onto the car first, then into the
-container:
+Both client scripts live directly in `ut-av/dcdrive` under `car_deploy/` (`car_deploy/roboracer_chunk_buffered_client.py` and `car_deploy/social_baseline.py`). Copy them from your `ut-av/dcdrive` checkout onto the car and into the container:
 
 ```bash
-# from robolang (or anywhere that can reach both robolang and the car)
-scp tarunrav@robolang.csres.utexas.edu:/scratch/tarunrav/roboracer_chunk_buffered_client.py \
-    tarunrav@robolang.csres.utexas.edu:/scratch/tarunrav/social_baseline.py \
+# from a host with ut-av/dcdrive checked out (or clone https://github.com/ut-av/dcdrive directly)
+scp car_deploy/roboracer_chunk_buffered_client.py car_deploy/social_baseline.py \
     orin@<car-ip-or-vpn-address>:/home/orin/
 
 # on the car

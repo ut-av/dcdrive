@@ -1,11 +1,9 @@
 # Getting today's fixes onto a car
 
-Everything here is self-contained. The car's `cosmos-edge` checkout is a
-different repo lineage (`nathantsoi/cosmos-edge`, one "initial commit") from
-this branch, so `git pull` would be messy — apply the patch instead.
-
-**orin10 has already had all of this applied.** These steps are for a *second*
-car, a re-image, or reproducing the state from scratch.
+Everything here is self-contained inside `ut-av/dcdrive`:
+- `car_deploy/roboracer_chunk_buffered_client.py` — 15 Hz receding-horizon WebSocket client (supports `--direction`, `--caption`, `--live`, `--subgoal-lookahead-s`, and `--record-bag`)
+- `car_deploy/social_baseline.py` — random-cycling social-behavior evaluation client (`pass_right`, `pass_left`, `wait`)
+- Both CPU `torch.linalg.solve` in `fm_solvers_unipc.py` and non-persistent buffer rebuilding in `action_policy_server_roboracer.py` are now integrated directly on `roboracer-action-policy`.
 
 ## What the fixes are
 
