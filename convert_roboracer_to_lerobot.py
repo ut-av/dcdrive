@@ -155,7 +155,21 @@ def decode_odom_pose(data: bytes):
     """Decode nav_msgs/Odometry pose: (x, y, z, qx, qy, qz, qw) as float64."""
     raw = bytes(data)
     try:
-        vals = struct.unpack_from('<7d', raw, ODOM_POSE_OFFSET)
+        # Parse CDR header + variable-length frame_id / child_frame_id dynamically
+        # so non-"odom"/"base_link" frame names decode at the true 8-byte aligned offset.
+        if len(raw) >= 16:
+            pos = 8  # relative to CDR encapsulation end (raw[4:]) -> skip sec(4)+nanosec(4)
+            frame_len = struct.unpack_from('<I', raw, 4 + pos)[0]
+            pos += 4 + frame_len
+            pos = (pos + 3) & ~3
+            child_len = struct.unpack_from('<I', raw, 4 + pos)[0]
+            pos += 4 + child_len
+            pos = (pos + 7) & ~7
+            pose_offset = 4 + pos
+        else:
+            pose_offset = ODOM_POSE_OFFSET
+
+        vals = struct.unpack_from('<7d', raw, pose_offset)
         x, y, z, qx, qy, qz, qw = vals
         # Sanity check: position reasonable, quaternion unit
         qmag = (qx**2 + qy**2 + qz**2 + qw**2) ** 0.5

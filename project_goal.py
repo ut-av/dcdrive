@@ -90,9 +90,9 @@ def project_goal_onto_image(
     goal_y: float,
     cam_height: float = CAM_HEIGHT_M,
     cam_pitch: float = CAM_PITCH_RAD,
-    cam_f: float = CAM_F,
-    cam_cx: float = CAM_CX,
-    cam_cy: float = CAM_CY,
+    cam_f: float | None = None,
+    cam_cx: float | None = None,
+    cam_cy: float | None = None,
 ) -> np.ndarray:
     """
     Draw a goal indicator dot on `image` and return the annotated copy.
@@ -102,13 +102,19 @@ def project_goal_onto_image(
         robot_x/y:   robot position in odom frame (meters)
         robot_yaw:   robot heading in odom frame (radians, CCW positive)
         goal_x/y:    goal position in odom frame (meters)
-        cam_*:       camera intrinsics (defaults = IMX219 320x240)
+        cam_*:       camera intrinsics (defaults computed from image size & 66° FOV)
 
     Returns:
         Annotated image (copy, original unchanged).
     """
     out = image.copy()
     h, w = out.shape[:2]
+    if cam_cx is None:
+        cam_cx = w / 2.0
+    if cam_cy is None:
+        cam_cy = h / 2.0
+    if cam_f is None:
+        cam_f = (w / 2.0) / math.tan(math.radians(CAM_FOV_H_DEG / 2.0))
 
     # --- Step 1: goal in robot-local frame (forward=+x_local, left=+y_local) ---
     dx_world = goal_x - robot_x
