@@ -91,6 +91,21 @@ any car whose tree came from elsewhere.
 
 ## Apply
 
+### Current Airfield Car Workflow (`roboracer_ws/packages/`)
+
+```bash
+# 1. copy client scripts onto the car (into packages/ut_automata/ or /tmp/)
+scp car_deploy/roboracer_chunk_buffered_client.py car_deploy/social_baseline.py utavXX@<car-ip>:~/roboracer_ws/packages/ut_automata/
+
+# 2. run inside the ut_automata container (includes python3-websockets & python3-msgpack)
+ssh utavXX@<car-ip>
+cd ~/roboracer_ws
+airfield package shell ut_automata
+python3 ~/workspace/src/ut_automata/roboracer_chunk_buffered_client.py --server-ip 10.0.0.211 --server-port 18766 --direction loop_ccw
+```
+
+### Legacy Container Layout (`src/cosmos-edge`, historical)
+
 ```bash
 # 1. framework fixes
 scp car_deploy/roboracer_car_fixes.patch orin@<car-ip>:/tmp/
