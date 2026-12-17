@@ -36,9 +36,10 @@ of writing — training was using all 8 GPUs). Before trusting this:
      only) before ever calling the real ROS2 publisher.
 
 Example:
-  PYTHONPATH=. python -m cosmos_framework.scripts.action_policy_server_roboracer \
-    --checkpoint-path /scratch/tarunrav/cosmos-framework/outputs/cosmos3_action/action_sft/action_policy_roboracer_repro_v8/checkpoints/iter_000004000 \
-    --port 8765
+  PYTHONPATH=. python3 -m cosmos_framework.scripts.action_policy_server_roboracer \
+    --checkpoint-path $WORK/models/model_best_4200_int4 \
+    --eval-root $SCRATCH/roboracer_lerobot_eval \
+    --port 18766
 """
 
 from cosmos_framework.inference.common.init import init_script
@@ -46,6 +47,7 @@ from cosmos_framework.inference.common.init import init_script
 init_script()
 
 import asyncio
+import os
 import threading
 from pathlib import Path
 
@@ -332,8 +334,8 @@ def main(
     checkpoint_path: str,
     port: int = 8765,
     host: str = "0.0.0.0",
-    eval_root: str = "/scratch/tarunrav/roboracer_lerobot_eval",
-    vae_path: str = "/home/tarunrav/cosmos-framework/examples/checkpoints/wan22_vae/Wan2.2_VAE.pth",
+    eval_root: str = os.environ.get("ROBORACER_EVAL_ROOT", "./roboracer_lerobot_eval"),
+    vae_path: str = os.environ.get("WAN_VAE_PATH", "./examples/checkpoints/wan22_vae/Wan2.2_VAE_fp16.pth"),
 ) -> None:
     service = RoboracerPolicyService(checkpoint_path=checkpoint_path, eval_root=eval_root, vae_path=vae_path)
     asyncio.run(_serve(service, host, port))

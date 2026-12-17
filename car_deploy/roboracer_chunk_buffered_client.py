@@ -26,8 +26,8 @@ SAFETY (--dry-run is the default and must be deliberately disabled):
     command regardless of what the model predicts, as a second safety net
     independent of the car's own override logic.
 
-Run inside the orin_roboracer container:
-    python3 roboracer_chunk_buffered_client.py --server-ip 10.0.0.212 --server-port 18765
+Run inside the car's `ut_automata` container (`airfield package shell ut_automata`):
+    python3 roboracer_chunk_buffered_client.py --server-ip 127.0.0.1 --server-port 18766
     # add --direction right to drive the right-handed (clockwise) course instead
     # of the default left-handed loop - must match the actual course or the
     # model is conditioned on the wrong text caption (see action_policy_server_roboracer.py)
@@ -292,7 +292,7 @@ class ChunkBufferedPolicyClient(Node):
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--server-ip", type=str, default="10.0.0.212")
+    parser.add_argument("--server-ip", type=str, default="127.0.0.1")
     parser.add_argument("--server-port", type=int, default=18765)
     parser.add_argument("--live", action="store_true",
                          help="Actually publish to /ackermann_curvature_drive. Default is dry-run (log only).")

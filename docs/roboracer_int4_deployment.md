@@ -1,114 +1,137 @@
 # Deploying the quantized roboracer policy — step by step
 
-Goal: get the INT4-quantized, distilled 4B roboracer driving policy serving
-on robolidar, confirm it produces sane output, then drive the car with it
-and fold the new data back into training.
+Goal: serve the INT4-quantized, distilled 4B roboracer driving policy on a
+**TACC GPU compute node** (reached via an SSH tunnel) or an **8 GB+ UTCS GPU
+desktop**, confirm it produces sane output, then drive the car with it and fold
+new DAgger data back into training.
 
-**You need nothing except your own robolidar login.** No git clone, no venv,
-no `uv sync`, no bitsandbytes install, no re-running the export/quantization
-pipeline. The code, the Python environment, and the already-quantized model
-are all sitting on robolidar's shared `/scratch` under Tarun's account with
-world-readable permissions (verified `644`/`755` throughout every path
-involved) — any account on the machine can read and execute all of it
-directly. Step 2's launch command is the entire setup.
+---
 
 ## 0. Prerequisites
 
-- Your own login on `robolidar.csres.utexas.edu`.
-- The car reachable over the lab's WireGuard VPN (see step 4).
-- **Outbound internet from robolidar on first launch.** The checkpoint ships
-  weights but not tokenizer files, so the server fetches the text tokenizer for
-  `Qwen/Qwen3-VL-4B-Instruct` from Hugging Face the first time you run it. It is
-  a few MB, goes to your own `~/.cache/huggingface`, and is cached from then on.
-  No token needed — the repo is public.
+- Your **TACC** account and course allocation (or an 8 GB+ UTCS GPU workstation
+  for local inference).
+- The F1TENTH car reachable over the lab's WireGuard VPN.
+- `uv` installed and [`ut-av/dcdrive`](https://github.com/ut-av/dcdrive) (`roboracer-action-policy` branch) cloned.
+- **Outbound internet on first launch** (or a pre-populated Hugging Face cache):
+  `model_best_4200_int4/` ships weights without tokenizer files, so the server
+  fetches the `Qwen/Qwen3-VL-4B-Instruct` text tokenizer from Hugging Face into
+  `$HF_HOME` (or `~/.cache/huggingface`) on first launch. No HF token is needed.
 
-That's it. (A separate git checkout is only useful if you want to *edit*
-code — see the very end of this doc — not to run what's already there.)
+> **Making it fully offline (optional).** `model_best_4200_int4/` contains
+> `config.json` and `model.safetensors`. Re-exporting through
+> `quantize_int4.py` also copies the tokenizer, processor, and `vision_encoder/`
+> files into the checkpoint directory so no Hugging Face fetch is required.
 
-**Verified:** the launch command in step 2 was run start-to-finish from a clean
-shell and the smoke test in step 3 returned 32 valid steps, no NaN. If it fails
-for you, it is environmental — capture the traceback rather than editing the
-command.
+---
 
-> **Making it fully offline (optional).** `model_best_4200_int4/` contains only
-> `config.json` and `model.safetensors`. Re-exporting it through
-> `quantize_int4.py` also copies the tokenizer, processor and `vision_encoder/`
-> files into the checkpoint directory, which removes the Hugging Face fetch
-> above. Worth doing if this ever has to run somewhere without internet.
+## 1. Environment & model setup (TACC or GPU desktop)
 
-## 1. Model files — no transfer needed
-
-Both already have world-readable permissions on robolidar's shared
-`/scratch` (verified `644`/`755` throughout the path, any account on the
-machine can read them):
-
-```
-/scratch/tarunrav/cosmos-framework/outputs/cosmos3_action/action_sft/action_policy_roboracer_distill_v1/model_best_4200_int4/
-/scratch/tarunrav/cosmos-framework/examples/checkpoints/wan22_vae/Wan2.2_VAE_fp16.pth
-```
-
-Just reference these paths directly in the launch command below. If you'd
-rather have your own copy (optional — it's a local copy on the same
-`/scratch` volume, not a network transfer, so it's fast regardless of size):
+On **TACC**, keep repositories and persistent checkpoints in `$WORK`, and place
+caches, datasets, and temporary outputs in `$SCRATCH` (do not fill your `$HOME`
+quota). Never run GPU workloads or heavy conversions on a TACC login node.
 
 ```bash
-mkdir -p ~/roboracer_deploy
-cp -r /scratch/tarunrav/cosmos-framework/outputs/cosmos3_action/action_sft/action_policy_roboracer_distill_v1/model_best_4200_int4 ~/roboracer_deploy/
-cp /scratch/tarunrav/cosmos-framework/examples/checkpoints/wan22_vae/Wan2.2_VAE_fp16.pth ~/roboracer_deploy/
-sed -i "s|/scratch/tarunrav/cosmos-framework/examples/checkpoints/wan22_vae/Wan2.2_VAE_fp16.pth|$HOME/roboracer_deploy/Wan2.2_VAE_fp16.pth|" \
-  ~/roboracer_deploy/model_best_4200_int4/config.json
+export UV_CACHE_DIR="$SCRATCH/.cache/uv"
+export HF_HOME="$SCRATCH/.cache/huggingface"
+mkdir -p "$UV_CACHE_DIR" "$HF_HOME"
+
+git clone -b roboracer-action-policy https://github.com/ut-av/dcdrive.git "$WORK/dcdrive"
+cd "$WORK/dcdrive"
+
+# Setup venv & dependencies (use cu128-train on CUDA 12.x drivers, cu130-train on CUDA 13.x)
+uv venv --python 3.13
+UV_CACHE_DIR="$UV_CACHE_DIR" uv sync --group cu128-train --extra train
+UV_CACHE_DIR="$UV_CACHE_DIR" VIRTUAL_ENV=.venv .venv/bin/uv pip install bitsandbytes
 ```
 
-## 2. Launch the inference server (on robolidar)
+Stage your checkpoints and update `tokenizer.vae_path` inside `config.json` so
+it points to your local `Wan2.2_VAE_fp16.pth`:
 
-Check GPUs are free first:
 ```bash
-nvidia-smi
+mkdir -p "$WORK/models"
+cp -r "$COURSE_SHARED/model_best_4200_int4" "$WORK/models/"
+cp "$COURSE_SHARED/Wan2.2_VAE_fp16.pth" "$WORK/models/"
+
+python3 -c '
+import json, os, pathlib
+cfg_path = pathlib.Path(os.environ["WORK"]) / "models/model_best_4200_int4/config.json"
+cfg = json.loads(cfg_path.read_text())
+cfg["tokenizer"]["vae_path"] = str(pathlib.Path(os.environ["WORK"]) / "models/Wan2.2_VAE_fp16.pth")
+cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+'
 ```
 
-Then, using Tarun's existing venv directly — no setup, no `uv sync`, nothing
-to install:
+*(On an 8 GB+ UTCS GPU desktop, substitute `/var/local/$USER` for `$WORK` and `$SCRATCH`.)*
+
+---
+
+## 2. Launch the inference server
+
+### Option A: TACC GPU compute node (`idev` / `sbatch`)
+
+Never run inference on a TACC login node. Start an interactive GPU session (for
+example on Lonestar6; adjust partition/time/allocation for your TACC system):
 
 ```bash
-cd /scratch/tarunrav/cosmos-framework
+idev -p gpu-a100-small -N 1 -n 1 -t 01:00:00 -A <allocation>
+```
 
-CUDA_VISIBLE_DEVICES=<free GPU index> \
-nohup setsid /scratch/tarunrav/cosmos-framework/.venv/bin/python3 \
-  -m cosmos_framework.scripts.action_policy_server_roboracer \
-  --checkpoint-path /scratch/tarunrav/cosmos-framework/outputs/cosmos3_action/action_sft/action_policy_roboracer_distill_v1/model_best_4200_int4 \
-  --vae-path /scratch/tarunrav/cosmos-framework/examples/checkpoints/wan22_vae/Wan2.2_VAE_fp16.pth \
-  --eval-root /scratch/tarunrav/roboracer_lerobot_eval \
+On the allocated compute node:
+
+```bash
+hostname -s   # note compute node hostname, e.g. c301-001
+cd "$WORK/dcdrive"
+.venv/bin/python3 -m cosmos_framework.scripts.action_policy_server_roboracer \
+  --checkpoint-path "$WORK/models/model_best_4200_int4" \
+  --vae-path "$WORK/models/Wan2.2_VAE_fp16.pth" \
+  --eval-root "$SCRATCH/roboracer_lerobot_eval" \
   --port 18766 \
-  < /dev/null > /tmp/roboracer_int4_server.log 2>&1 &
-disown
+  > "$SCRATCH/roboracer_int4_server.log" 2>&1 &
 
-tail -f /tmp/roboracer_int4_server.log   # watch for "ready" + "listening on ws://0.0.0.0:18766"
+tail -f "$SCRATCH/roboracer_int4_server.log"   # watch for "ready" + "listening on ws://0.0.0.0:18766"
 ```
 
-This is simpler than the old teacher-model launch command — no
-`BASE_CHECKPOINT_PATH`, `ROBORACER_TRAIN_ROOT`, or `LD_LIBRARY_PATH`
-overrides needed. Those were specific to the old DCP-checkpoint loading
-path; the quantized checkpoint is HF-format and auto-detected, bypassing
-that path entirely (fixed this session — see `CLAUDE.md`).
+Open an SSH port-forwarding tunnel so your car (or WireGuard-connected laptop)
+can reach the compute node's port `18766`:
 
-**Note on `--vae-path`:** for this HF/INT4 checkpoint type, the server only
-uses `--vae-path` when loading the *old* DCP format — for HF checkpoints it's
-accepted but silently unused. The VAE path that actually takes effect is
-whatever is baked into the checkpoint's own `tokenizer.vae_path` field in
-`model_best_4200_int4/config.json` (already pointed at `Wan2.2_VAE_fp16.pth`).
-If you ever move the model or VAE file elsewhere, edit that `config.json`
-directly (same `sed` shown in step 1's optional-copy block) — changing the
-`--vae-path` flag on the command line will not have any effect.
+```bash
+# Directly from the car (client connects to --server-ip 127.0.0.1 --server-port 18766):
+ssh -N -L 18766:<compute-node>:18766 <tacc-user>@<tacc-host>
+```
 
-If you see a Python traceback instead of "ready", stop — do not proceed to
-the car with an unconfirmed server. Capture the full traceback rather than
-guessing; several bugs found getting this checkpoint to serve had
-misleading top-level error messages (see `CLAUDE.md`'s bug list).
+### Option B: 8 GB+ UTCS GPU workstation
+
+Because the INT4 checkpoint + fp16 VAE uses `~5.7 GB` VRAM, an 8 GB+ workstation
+(e.g., `nuummite.cs.utexas.edu` with an NVIDIA T1000 8 GB) can host the server
+locally for lower-latency tethered rollouts:
+
+```bash
+nvidia-smi   # verify GPU memory is free
+cd /var/local/$USER/dcdrive
+CUDA_VISIBLE_DEVICES=0 \
+setsid nohup .venv/bin/python3 -m cosmos_framework.scripts.action_policy_server_roboracer \
+  --checkpoint-path /var/local/$USER/models/model_best_4200_int4 \
+  --vae-path /var/local/$USER/models/Wan2.2_VAE_fp16.pth \
+  --eval-root /var/local/$USER/roboracer_lerobot_eval \
+  --port 18766 \
+  < /dev/null > /tmp/roboracer_int4_server_$USER.log 2>&1 &
+
+tail -f /tmp/roboracer_int4_server_$USER.log
+```
+
+**Note on `--vae-path`:** For HF/INT4 checkpoints, the server reads
+`tokenizer.vae_path` from `model_best_4200_int4/config.json` (step 1); the CLI
+`--vae-path` flag only applies to legacy DCP checkpoints.
+
+If you see a Python traceback instead of `"ready"`, stop and inspect the
+traceback before proceeding to the car.
+
+---
 
 ## 3. Smoke-test with a fake request (no car needed)
 
-From any machine that can reach robolidar's port 18766 (or the same
-session, connecting to `localhost`):
+On the server host (or anywhere with an active SSH tunnel to `localhost:18766`):
 
 ```python
 import asyncio, msgpack, numpy as np, websockets
@@ -130,63 +153,49 @@ async def main():
 asyncio.run(main())
 ```
 
-Expected: `curvature` roughly in `[-1, 1]` (1/m), `velocity` roughly in
-`[0, 2]` (m/s), no NaN, no `SERVER ERROR`. Random noise input won't produce
-a meaningful driving decision, but the numbers should look plausible, not
-garbage.
+Expected: `curvature` roughly in `[-1, 1]` (1/m), `velocity` roughly in `[0, 2]`
+(m/s), no `NaN`, and no `SERVER ERROR`.
 
-## 4. Get on the car
+---
 
-```bash
-ssh into car
-ping 10.0.0.211     # confirm the car can reach robolidar over the VPN
-docker ps           # confirm orin_roboracer is up; if not, bring up at least the camera node
-```
+## 4. Prepare the car & Airfield container
 
-`10.0.0.211` is robolidar's WireGuard VPN address (same mesh as robolang's
-`10.0.0.212` used previously — just a different host on it).
-
-## 5. Make sure the client + deps are ready in the container
-
-Both client scripts live directly in `ut-av/dcdrive` under `car_deploy/` (`car_deploy/roboracer_chunk_buffered_client.py` and `car_deploy/social_baseline.py`). Copy them from your `ut-av/dcdrive` checkout onto the car and into the container:
+On your car (`ssh utavXX@<car-ip>`):
 
 ```bash
-# from a host with ut-av/dcdrive checked out (or clone https://github.com/ut-av/dcdrive directly)
-scp car_deploy/roboracer_chunk_buffered_client.py car_deploy/social_baseline.py \
-    orin@<car-ip-or-vpn-address>:/home/orin/
-
-# on the car
-docker cp /home/orin/roboracer_chunk_buffered_client.py orin_roboracer:/tmp/roboracer_chunk_buffered_client.py
-docker cp /home/orin/social_baseline.py orin_roboracer:/tmp/social_baseline.py
+cd ~/roboracer_ws
+airfield project up navstack   # or teleop for camera + VESC + GUI
 ```
 
-(If `/home/orin/` already has current copies on the car you're using, this
-step is a harmless no-op — just skip straight to the `docker cp` lines.)
-
-## 5.5 Start navstack
-```bash
-cd ~/roboracer_ws/tmux/navstack/
-tmuxinator
-```
-```bash
-pip install websockets # if needed
-```
-## 6. Dry-run sanity check (inside the container shell)
+Copy the client scripts from `ut-av/dcdrive/car_deploy/` into `~/roboracer_ws/packages/ut_automata/`
+(or `/tmp/`), then open a shell inside `ut_automata` (which provides
+`python3-websockets` and `python3-msgpack`):
 
 ```bash
-python3 /tmp/roboracer_chunk_buffered_client.py --server-ip 10.0.0.211 --server-port 18766
+airfield package shell ut_automata
 ```
 
-Watch the logged curvature/velocity for a bit — confirm it looks sane (no
-garbage, no constant clamping). Ctrl+C to stop.
+---
 
-## 7. Choosing a navigation or social behavior
+## 5. Dry-run sanity check (inside the `ut_automata` container)
 
-The server conditions on a text caption, selected via the client's
-`--direction` flag (a short token, mapped server-side to the exact trained
-caption string — typo-safe, since a free-form caption that doesn't
-character-for-character match a training caption falls outside the trained
-distribution). Default is `loop_ccw` if you omit the flag.
+```bash
+python3 ~/workspace/src/ut_automata/roboracer_chunk_buffered_client.py \
+  --server-ip 127.0.0.1 \
+  --server-port 18766
+```
+
+*(Replace `127.0.0.1` with `<server-ip>` if connecting directly to a WireGuard-accessible GPU workstation instead of an SSH tunnel.)*
+
+Watch the logged curvature/velocity while moving the car manually — confirm it
+looks sane (no `NaN`, no constant clamping). Press `Ctrl+C` to stop.
+
+---
+
+## 6. Choosing a navigation or social behavior
+
+The server conditions on a text caption selected via `--direction` (mapped
+server-side to the exact trained caption string):
 
 | Token | Behavior |
 |---|---|
@@ -202,113 +211,69 @@ distribution). Default is `loop_ccw` if you omit the flag.
 | `pass_left` | Pass a person on the left |
 | `wait` | Wait for a person to pass |
 
-Pass it directly on any client invocation, e.g. to test the `pass_right`
-social behavior in dry-run:
+To cycle randomly across the three social behaviors (`pass_right`, `pass_left`, `wait`), use `social_baseline.py`:
 
 ```bash
-python3 /tmp/roboracer_chunk_buffered_client.py --server-ip 10.0.0.211 --server-port 18766 --direction pass_right
+python3 ~/workspace/src/ut_automata/social_baseline.py --server-ip 127.0.0.1 --server-port 18766 --live
 ```
 
-or live, recording the session, driving a clockwise loop:
+Note: `social_baseline.py` accepts `--record-bag` on the command line for CLI
+compatibility but does not spawn `ros2 bag record`. Use
+`roboracer_chunk_buffered_client.py --record-bag ...` for DAgger recording.
+
+There is also `--caption "..."` on `roboracer_chunk_buffered_client.py` for
+zero-shot free-form text experiments outside the trained token table above.
+
+---
+
+## 7. Drive live, recording the session
 
 ```bash
-python3 /tmp/roboracer_chunk_buffered_client.py --server-ip 10.0.0.211 --server-port 18766 \
-  --live --direction loop_cw --record-bag roboracer_$(date +%Y%m%d_%H%M%S)_dagger
+python3 ~/workspace/src/ut_automata/roboracer_chunk_buffered_client.py \
+  --server-ip 127.0.0.1 \
+  --server-port 18766 \
+  --live \
+  --direction loop_ccw \
+  --record-bag roboracer_$(date +%Y%m%d_%H%M%S)_dagger
 ```
 
-**The script that randomly cycles between the three social behaviors** (what
-you're likely thinking of) is `social_baseline.py` — it holds each of
-`pass_right` / `pass_left` / `wait` for ~5 seconds, cycling automatically, so
-you can observe all three behaviors in one run without manually restarting
-the client for each token:
+Hold `R1` to enable autonomous mode; nudge the joystick whenever you want to
+correct it (instantly overrides per-axis). Press `Ctrl+C` when finished so the
+bag finalizes cleanly. Then exit your TACC `idev` allocation (or `scancel` your
+Slurm job) so allocation hours are not wasted.
+
+---
+
+## 8. Fold DAgger bags back into TACC training
+
+Transfer the recorded bag to `$SCRATCH/roboracer_bags` on TACC and run
+conversion + training via `idev` or `sbatch`:
 
 ```bash
-python3 /tmp/social_baseline.py --server-ip 10.0.0.211 --server-port 18766 --live
-```
-(drop `--live` to dry-run it first, same as the regular client.)
-
-Note: `social_baseline.py` accepts `--record-bag` on the command line but does
-**not** actually start a `ros2 bag record` process with it (verified in
-source — the flag is parsed but never used). If you want to record a DAgger
-bag, use `roboracer_chunk_buffered_client.py --record-bag ...` with a fixed
-`--direction` instead (step 8), not `social_baseline.py`.
-
-There's also a `--caption` flag on the regular client for free-form text
-outside the trained-token vocabulary above (e.g. `--caption "Drive the
-roboracer vehicle to the elevator at the end of the hall."`) — this is for
-zero-shot generalization testing only, not a normal deployment path, since
-it isn't guaranteed to match anything the model was actually trained on.
-
-## 8. Drive live, recording the session
-
-```bash
-python3 /tmp/roboracer_chunk_buffered_client.py --server-ip 10.0.0.211 --server-port 18766 \
-  --live --record-bag roboracer_$(date +%Y%m%d_%H%M%S)_dagger
+scp -r roboracer_<timestamp>_dagger <tacc-user>@<tacc-host>:"\$SCRATCH/roboracer_bags/"
 ```
 
-Hold R1 to enable autonomous mode; nudge the joystick whenever you want to
-correct it (instantly overrides per-axis). When done, Ctrl+C — this stops
-driving and finalizes the bag cleanly.
-
-## 9. Get the bag off the car and into the conversion pipeline
-
-The bag lands in the current working directory of step 8, named
-`roboracer_<timestamp>_dagger/`. Copy it wherever the other training bags
-live (same convention as the existing 31 train bags, so
-`convert_roboracer_to_lerobot.py --bags-dir` finds it alongside them):
+On a TACC compute node (`idev` or `sbatch`):
 
 ```bash
-scp -r roboracer_20260628_120000_dagger <destination-matching-existing-bags-location>
-```
+cd "$WORK/dcdrive"
+.venv/bin/python3 scan_roboracer_bag_quality.py --bags-dir "$SCRATCH/roboracer_bags"
 
-## 10. Convert and add to the train split
-
-```bash
-cd /scratch/tarunrav/cosmos-framework
-python convert_roboracer_to_lerobot.py \
-  --bags-dir <dir containing roboracer_20260628_120000_dagger> \
-  --output-dir /scratch/tarunrav/roboracer_lerobot_train \
-  --bag-split-json roboracer_bag_split.json \
+# Add the new bag name to your train list in team_bag_split.json, then convert:
+.venv/bin/python3 convert_roboracer_to_lerobot.py \
+  --bags-dir "$SCRATCH/roboracer_bags" \
+  --output-dir "$SCRATCH/roboracer_lerobot_train" \
+  --bag-split-json team_bag_split.json \
   --split train
+
+.venv/bin/python3 compute_roboracer_stats.py --train-root "$SCRATCH/roboracer_lerobot_train"
 ```
 
-Then add `"roboracer_20260628_120000_dagger"` to the `"train"` list in
-`roboracer_bag_split.json`.
+---
 
-## 11. Resume fine-tuning on the updated dataset
+## Troubleshooting
 
-Same launch command as any other resume — `ROBORACER_TRAIN_ROOT` already
-points at the directory the new episode was just added to, so no extra flag
-is needed. Use the usual env vars + torchrun command for whichever
-experiment (nano SFT or distillation) you're continuing.
-
-## If something breaks
-
-1. **GPU out of memory** — check `nvidia-smi`, confirm nothing else is using
-   the GPU. ~5.7GB minimum for the model+VAE, more headroom is safer.
-2. **Car can't ping robolidar** — VPN routing issue, not a code issue; check
-   the WireGuard config before touching anything server-side.
-3. **Traceback on server launch** — capture the full traceback, don't guess.
-   Several bugs fixed this session had misleading top-level errors that
-   pointed to the wrong root cause (see `CLAUDE.md`).
-4. **Dry-run predictions look like garbage/constant clamping** — stop before
-   going live; this means the model or preprocessing has a real problem,
-   not something to push through.
-
-## If you want to edit code (not just run it)
-
-Everything above runs directly off Tarun's existing checkout and venv on
-robolidar — you're not editing anything there. If you want your own
-checkout to make changes:
-
-```bash
-git clone git@github.com:tarunravisankar/DriveDCCosmos.git
-cd DriveDCCosmos && git checkout roboracer-action-policy
-uv venv --python 3.13
-UV_CACHE_DIR=/tmp/uv_cache uv sync --group cu130-train --extra train
-UV_CACHE_DIR=/tmp/uv_cache VIRTUAL_ENV=.venv .venv/bin/uv pip install bitsandbytes
-```
-
-Then point `--checkpoint-path`/`--vae-path` at Tarun's existing model files
-(no need to copy those either, per step 1) while using your own venv to run
-the server.
+1. **GPU out of memory** — check `nvidia-smi`; INT4 checkpoint + fp16 VAE requires `~5.7 GB` minimum.
+2. **Client cannot connect to `ws://127.0.0.1:18766`** — confirm the SSH tunnel to `<compute-node>:18766` is active and the server log shows `listening on ws://0.0.0.0:18766`.
+3. **High latency over SSH tunnel** — verify TACC node allocation health or move live inference to an 8 GB+ UTCS GPU workstation over WireGuard.
+4. **Dry-run predictions show `NaN` or constant clamping** — stop before enabling `--live`; verify `config.json` `tokenizer.vae_path` and `roboracer_stats.json`.

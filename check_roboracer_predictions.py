@@ -13,16 +13,17 @@ what's actually happening in the frame (turning vs straight), once we undo
 the normalization?"
 
 Usage:
-    cd ~/cosmos-framework
-    export LD_LIBRARY_PATH=...  (see training launch command)
-    python check_roboracer_predictions.py \
-        --checkpoint-path /scratch/tarunrav/cosmos-framework/outputs/cosmos3_action/action_sft/action_policy_roboracer_repro/checkpoints/iter_000002000 \
+    cd $WORK/dcdrive
+    python3 check_roboracer_predictions.py \
+        --checkpoint-path $WORK/models/model_best_4200_int4 \
+        --dataset-root $SCRATCH/roboracer_lerobot_test \
         --num-samples 8
 """
 
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 
 import cv2
@@ -334,7 +335,7 @@ def main():
     # exists to check generalization, not memorization.
     parser.add_argument(
         "--dataset-root", "--dataset-dir", dest="dataset_root",
-        type=str, default="/scratch/tarunrav/roboracer_lerobot_test",
+        type=str, default=os.environ.get("ROBORACER_TEST_ROOT", "./roboracer_lerobot_test"),
     )
     parser.add_argument(
         "--mode", type=str, default="policy",
@@ -354,7 +355,7 @@ def main():
     parser.add_argument("--shift", type=float, default=5.0)
     parser.add_argument(
         "--plot-dir", "--output-dir", dest="plot_dir",
-        type=str, default="/scratch/tarunrav/roboracer_check_predictions/plots",
+        type=str, default=os.environ.get("ROBORACER_PLOT_DIR", "./roboracer_check_predictions/plots"),
     )
     args = parser.parse_args()
 
@@ -422,7 +423,7 @@ def main():
             "experiment_overrides": [
                 f"model.config.tokenizer.vae_path={args.vae_path}",
             ],
-            "output_dir": "/scratch/tarunrav/roboracer_check_predictions",
+            "output_dir": os.environ.get("ROBORACER_OUTPUT_DIR", "./roboracer_check_predictions"),
             "guardrails": False,
             # Training disabled EMA (model.ema.enabled=false in the repro TOML), so the
             # checkpoint has no net_ema.* weights — default use_ema_weights=True would try

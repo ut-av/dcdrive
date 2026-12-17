@@ -3,10 +3,10 @@ and wait on every inference chunk so we can observe all three behaviors in a
 single live run without manually restarting.
 
 Usage (dry run first):
-    python3 social_baseline.py --server-ip 10.0.0.211 --server-port 18765
+    python3 social_baseline.py --server-ip 127.0.0.1 --server-port 18766
 
 Then live:
-    python3 social_baseline.py --server-ip 10.0.0.211 --server-port 18765 --live
+    python3 social_baseline.py --server-ip 127.0.0.1 --server-port 18766 --live
 """
 
 import random
@@ -91,7 +91,7 @@ def main() -> None:
     import rclpy
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--server-ip", type=str, default="10.0.0.211")
+    parser.add_argument("--server-ip", type=str, default="127.0.0.1")
     parser.add_argument("--server-port", type=int, default=18765)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--max-velocity", type=float, default=1.0)

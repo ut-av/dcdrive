@@ -101,8 +101,9 @@ scp car_deploy/roboracer_chunk_buffered_client.py car_deploy/social_baseline.py 
 ssh utavXX@<car-ip>
 cd ~/roboracer_ws
 airfield package shell ut_automata
-python3 ~/workspace/src/ut_automata/roboracer_chunk_buffered_client.py --server-ip 10.0.0.211 --server-port 18766 --direction loop_ccw
+python3 ~/workspace/src/ut_automata/roboracer_chunk_buffered_client.py --server-ip 127.0.0.1 --server-port 18766 --direction loop_ccw
 ```
+(Replace `127.0.0.1` with `<server-ip>` if connecting directly over WireGuard instead of a TACC SSH tunnel.)
 
 ### Legacy Container Layout (`src/cosmos-edge`, historical)
 
@@ -129,7 +130,7 @@ using the table above — each change is a few lines.
 
 ## Which deployment path to use
 
-**Use the tethered path.** Model on robolang, car as a thin websocket client.
+**Use the tethered path.** Model on a TACC GPU compute node (via SSH port-forwarding tunnel) or an 8 GB+ GPU desktop, with the car acting as a thin WebSocket client.
 Measured on x86 at n=48 per dataset (see `docs/roboracer_edge_deployment.md` §5):
 `wait` tracks velocity at ρ = +0.55, `pass_right` tracks steering at ρ = +0.72,
 and INT4 costs nothing measurable versus bf16.
